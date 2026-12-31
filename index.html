@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Lancer scanner</title>
+<meta name="claude:search" content="A car scanner for the phone and the car's Android player. It shows live engine readings from an OBD adapter, says if the mix is lean or rich, records whole drives, groups fuel trim by engine speed and manifold pressure, compares drives, runs an AC test and reads fault codes. It has a pretend car for trying it out.">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<!--host-only--><meta http-equiv="Content-Security-Policy" content="default-src 'self' 'unsafe-inline' data: blob:; connect-src 'self'; form-action 'none'">
+<link rel="manifest" href="manifest.json"><link rel="apple-touch-icon" href="icon.png"><link rel="icon" href="icon.png"><!--/host-only-->
+<style>
+:root{color-scheme:light;--bg:#fff;--ink:#0c1116;--dim:#4a545e;--line:#c9d0d6;--fill:#eef1f3;--ok:#0a6b3c;--lean:#c02f00;--rich:#0b4fb3;--warn:#c02f00;--act:#0c1116;--acti:#fff}
+:root[data-look=night]{color-scheme:dark;--bg:#080a0c;--ink:#eceae3;--dim:#a3a9ae;--line:#30363c;--fill:#15191d;--ok:#46c98a;--lean:#ff7d4d;--rich:#74aaff;--warn:#ff7d4d;--act:#eceae3;--acti:#0a0c0e}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.4 -apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;font-variant-numeric:tabular-nums;display:grid;grid-template:auto auto minmax(0,1fr) auto/minmax(0,1fr);height:100dvh;-webkit-text-size-adjust:100%}
+button,select,input{font:inherit;color:inherit}
+button{min-height:48px;border:1.5px solid var(--line);background:var(--bg);border-radius:10px;padding:8px 16px;font-weight:600;touch-action:manipulation;cursor:pointer}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid var(--rich);outline-offset:2px}
+button.main,button[aria-pressed=true]{background:var(--act);color:var(--acti);border-color:var(--act)}
+button:disabled{opacity:.45}
+select,input{min-height:48px;border:1.5px solid var(--line);border-radius:10px;background:var(--bg);padding:8px 12px;width:100%;font-size:16px}
+h1{font-size:34px;line-height:1.08;margin:0 0 10px;letter-spacing:-.02em}h2{font-size:21px;margin:0 0 6px;line-height:1.2}p{margin:0 0 12px;max-width:62ch}.dim{color:var(--dim)}
+#top{padding:calc(8px + env(safe-area-inset-top)) calc(14px + env(safe-area-inset-right)) 8px calc(14px + env(safe-area-inset-left));display:flex;gap:10px;align-items:center;border-bottom:1.5px solid var(--line)}
+#dot{width:14px;height:14px;border-radius:50%;background:var(--line);flex:none}#dot.live{background:var(--ok)}#dot.bad{background:var(--warn)}#dot.busy{background:var(--dim)}
+#state{flex:1;font-weight:600;line-height:1.2;font-size:15px}#state small{display:block;font-weight:400;color:var(--dim);font-size:13px}
+#rec{display:flex;align-items:center;gap:8px;white-space:nowrap}#rec i{width:12px;height:12px;border-radius:50%;background:#d11a1a}#rec.on i{border-radius:2px}
+#bars>div{background:var(--warn);color:#fff;font-weight:650;padding:10px 14px;display:flex;gap:10px;align-items:center;border-bottom:1px solid var(--bg)}:root[data-look=night] #bars>div{color:#140600}#bars span{flex:1}#bars button{background:transparent;color:inherit;border-color:currentColor;min-height:44px;padding:4px 12px}#bars .good{background:var(--ok)}:root[data-look=night] #bars .good{color:#00150b}
+main{overflow-y:auto;overflow-x:hidden;padding:14px calc(14px + env(safe-area-inset-right)) 20px calc(14px + env(safe-area-inset-left));-webkit-overflow-scrolling:touch}
+[hidden]{display:none!important}
+nav{display:grid;grid-template-columns:repeat(5,1fr);border-top:1.5px solid var(--line);padding-bottom:env(safe-area-inset-bottom)}
+nav button{border:0;border-radius:0;padding:4px 2px;min-height:56px;font-size:15px;background:none;color:var(--dim)}nav button[aria-current=page]{color:var(--ink);box-shadow:inset 0 4px 0 var(--ink)}
+#mix{display:grid;gap:4px}
+#say{font-size:30px;font-weight:750;line-height:1.1;letter-spacing:-.02em}
+#tot{font-size:clamp(84px,27vw,132px);font-weight:750;line-height:.95;letter-spacing:-.05em}#tot small{font-size:.38em;letter-spacing:0;font-weight:600}
+.lean,.lean1,.lean2{color:var(--lean)}.rich,.rich1{color:var(--rich)}.ok{color:var(--ok)}.wait{color:var(--dim)}
+#scale{position:relative;height:26px;background:var(--fill);border-radius:6px;overflow:hidden}#scale b{position:absolute;top:0;bottom:0;background:currentColor}#scale u{position:absolute;left:50%;top:0;bottom:0;width:3px;margin-left:-1.5px;background:var(--ink)}
+.ends{display:flex;justify-content:space-between;font-size:14px;color:var(--dim)}
+#trims{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:6px}
+.num{display:block}.num span{display:block;color:var(--dim);font-size:15px}.num b{font-size:30px;line-height:1.1;letter-spacing:-.02em}.num b small{font-size:.55em;font-weight:500;letter-spacing:0;color:var(--dim)}.num.old b{opacity:.35}.num.bad b{color:var(--warn)}
+#tiles{order:2;display:grid;grid-template-columns:repeat(3,1fr);gap:12px 14px;border-top:1.5px solid var(--line);margin-top:12px;padding-top:12px}
+#live{display:flex;flex-direction:column}#marks{order:1;display:grid;gap:8px;border-top:1.5px solid var(--line);margin-top:14px;padding-top:12px}
+.pick{display:flex;gap:8px;align-items:center}.pick>span{width:44px;color:var(--dim);font-size:15px;flex:none}.pick button{flex:1;padding:8px 4px}
+#trend{width:100%;height:84px;display:block;margin-top:8px}
+.grid{width:100%;border-collapse:separate;border-spacing:2px;table-layout:fixed;font-size:15px}.grid th{font-weight:500;color:var(--dim);font-size:13px;padding:2px 0}.grid td{height:44px;text-align:center;font-weight:700;border-radius:4px;background:var(--fill);cursor:pointer;padding:0}.grid td.few{font-weight:400;color:var(--dim)!important;background:var(--fill)!important}.grid td.here{outline:3px solid var(--ink);outline-offset:-1px}
+.card{border-top:1.5px solid var(--line);padding:16px 0}.card:first-child{border:0;padding-top:0}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.row>*{flex:0 1 auto}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:10px}label{display:block;font-size:15px;color:var(--dim)}label select,label input{color:var(--ink);margin-top:3px}
+.big{font-size:56px;font-weight:750;letter-spacing:-.04em;line-height:1}
+.big1 #go{width:100%;min-height:120px;font-size:28px}
+.code{font-weight:750;font-size:22px}
+#pc{background:var(--rich);color:#fff;font-size:14px;font-weight:700;border-radius:6px;padding:4px 8px;white-space:nowrap}:root[data-look=night] #pc{color:#00102b}
+@media(max-width:430px){.grid{font-size:14px;border-spacing:1px}.grid th{font-size:12px}#rec{padding:8px 12px}}
+/* car player and phone on its side: menu at the left, two columns */
+@media(min-width:720px){
+ body{grid-template:auto auto minmax(0,1fr)/104px minmax(0,1fr)}#top,#bars{grid-column:2}main{grid-column:2;grid-row:3}
+ nav{grid-column:1;grid-row:1/4;grid-template:repeat(5,1fr)/1fr;border:0;border-right:1.5px solid var(--line);padding:0 0 0 env(safe-area-inset-left)}nav button{font-size:18px}nav button[aria-current=page]{box-shadow:inset 6px 0 0 var(--ink)}
+ #live{display:grid;grid-template-columns:minmax(0,1.05fr) minmax(0,1fr);gap:0 28px}#mix,#tiles,#marks{order:0}#tiles,#marks{margin-top:0;border:0;padding-top:0}#marks{grid-column:1/3;border-top:1.5px solid var(--line);margin-top:12px;padding-top:12px;grid-template-columns:1fr 1fr 1.3fr;gap:18px}
+ #tot{font-size:clamp(84px,13vw,150px)}#say{font-size:34px}.num b{font-size:34px}
+ .wide{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr);gap:0 28px;align-items:start}.wide .card:nth-child(2){border-top:0;padding-top:0}
+}
+@media(max-height:500px){.grid td{height:32px}#tot{font-size:72px}#trend{height:52px}nav button{min-height:44px}}
+</style>
+</head>
+<body>
+<header id="top"><span id="dot"></span><div id="state" role="status">Not connected</div><span id="pc" hidden>Pretend car</span><button id="rec" hidden><i></i><span>Record</span></button></header>
+<div id="bars" role="alert"></div>
+<main>
+ <section id="start">
+  <h1>Connect to your car</h1>
+  <p id="how">Plug in the OBD adapter, turn the ignition on, and close Car Scanner first. Only one app can use the adapter at a time.</p>
+  <div class="row"><button class="main" id="go">Connect adapter</button><button id="sim">Try a pretend car</button></div>
+  <p style="margin-top:14px"><button id="goall">My adapter isn't in the list</button></p>
+  <p class="dim">For a passenger, or for you when parked. The app only reads. It never clears codes or changes anything in the car, and drives stay on this device until you send them.</p>
+ </section>
+ <section id="live" hidden>
+  <div id="mix" aria-live="off"><div id="say"></div><div id="tot"></div><div id="scale"><b></b><u></u></div><div class="ends"><span>Rich</span><span id="tl"></span><span>Lean</span></div>
+   <div id="trims"></div><canvas id="trend" aria-label="Total trim over the last minute"></canvas></div>
+  <div id="tiles"></div>
+  <div id="marks"><div class="pick" data-k="fuel"><span>Fuel</span><button data-v="gas">Gas</button><button data-v="petrol">Petrol</button></div><div class="pick" data-k="ac"><span>AC</span><button data-v="on">On</button><button data-v="off">Off</button></div><div class="pick" id="mapname"><span>Map</span></div></div>
+ </section>
+ <section id="map" hidden></section>
+ <section id="check" hidden></section>
+ <section id="drives" hidden></section>
+ <section id="set" hidden></section>
+</main>
+<nav><button data-tab="live">Live</button><button data-tab="map">Map</button><button data-tab="check">Checks</button><button data-tab="drives">Drives</button><button data-tab="set">Settings</button></nav>
+<script src="core.js"></script><script src="app.js"></script>
+</body></html>
