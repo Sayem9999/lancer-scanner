@@ -6,9 +6,10 @@ const dur = s => { s = Math.max(0,Math.round(s)); return (s >= 3600 ? Math.floor
 const store = { get(k,d) { try { return JSON.parse(localStorage.getItem('scan.'+k)) ?? d; } catch { return d; } }, set(k,v) { try { localStorage.setItem('scan.'+k, JSON.stringify(v)); } catch {} } };
 const cfg = Object.assign({look:'auto',autorec:true,sound:true,maps:['v8','v10']}, store.get('cfg',{})); const lim = Object.assign({}, O.LIMITS, cfg.lim);
 const save = () => { cfg.lim = lim; store.set('cfg',cfg); };
-let tab = 'live', reader = null, demo = false, connected = false, stateKind = '', stateText = 'Not connected', lastAt = 0;
-let now = {}, at = {}, trend = [], marks = {fuel:'',ac:'',map:cfg.lastMap||''}, live = new O.TrimMap(), alarms = new O.Alarms(lim), ac = null, codesRes = null;
-const logs = []; const log = s => { logs.push(new Date().toTimeString().slice(0,8)+' '+s); if (logs.length > 400) logs.shift(); if (rec) rec.note(s); };
+const VER = '1.3';
+let tab = 'live', reader = null, demo = false, connected = false, stateKind = '', stateText = 'Not connected', lastAt = 0, begunAt = 0, told = false;
+let now = {}, at = {}, trend = [], hist = new GRAPH.Hist(660), marks = {fuel:'',ac:'',map:cfg.lastMap||''}, live = new O.TrimMap(), alarms = new O.Alarms(lim), ac = null, codesRes = null;
+const logs = []; const log = s => { if (/^no answer/.test(s) && (document.visibilityState === 'hidden' || Date.now()-shownAt < 6000)) s = 'paused while the page was off screen'; logs.push(new Date().toTimeString().slice(0,8)+' '+s); if (logs.length > 400) logs.shift(); if (rec) rec.note(s); };
 
 // ---------- saving: every second goes to the browser's database, so a crash loses at most that second ----------
 let dbp;
@@ -18,10 +19,11 @@ const allDrives = () => tx(['drives'],'readonly', t => t.objectStore('drives').g
 const parts = id => tx(['parts'],'readonly', t => t.objectStore('parts').index('drive').getAll(id));
 const csvOf = async id => { const p = await parts(id); return O.HEAD+'\n'+p.map(x => x.text).join(''); };
 
+const CARRY = 1800000; let hiddenAt = 0, shownAt = 0, away = null, unfinished = null; allDrives().then(a => { if (a[0] && !a[0].done && !rec) unfinished = a[0]; }).catch(() => {});
 let rec = null, recWant = false, lastSaved = null;
 class Recorder {
-  constructor() { const d = new Date(); this.meta = {id:(demo?'demo_':'drive_')+O.stamp(d), start:+d, last:+d, rows:0, gaps:0, lost:0, demo, done:false}; this.buf = ''; this.lastRow = 0; this.fail = null; this.q = Promise.resolve();
-    this.note('scanner 1.0 '+(demo?'pretend car ':'')+navigator.userAgent); this.t = setInterval(() => this.flush(), 1000); }
+  constructor(old) { const d = new Date(); this.meta = old ? {...old} : {id:(demo?'demo_':'drive_')+O.stamp(d), start:+d, last:+d, rows:0, gaps:0, lost:0, demo, done:false}; this.buf = ''; this.lastRow = old ? old.last : 0; this.fail = null; this.q = Promise.resolve();
+    this.note((old ? 'page opened again, same drive. ' : '')+'scanner '+VER+' '+(demo?'pretend car ':'')+navigator.userAgent); this.t = setInterval(() => this.flush(), 1000); }
   line(v,n) { const t = Date.now(); this.buf += O.row(this.meta.start,t,v,n,marks)+'\n'; this.meta.last = t; }
   data(v) { const t = Date.now(); if (this.lastRow && t-this.lastRow > 5000) { this.meta.gaps++; this.meta.lost += (t-this.lastRow)/1000; this.line({},'gap of '+Math.round((t-this.lastRow)/1000)+' s'); } this.lastRow = t; this.meta.rows++; this.line(v); }
   note(n) { this.line({},n); }
@@ -30,17 +32,22 @@ class Recorder {
       .then(() => { this.fail = null; }, e => { this.buf = text + this.buf; this.fail = e.name === 'QuotaExceededError' ? 'This device is out of space. Nothing new is being saved' : 'Saving failed. Nothing new is being saved'; }); }
   async end(why) { this.note('recording ended: '+why); clearInterval(this.t); this.meta.done = true; await this.flush(); }
 }
-function startRec() { if (rec) return; recWant = true; lastSaved = null; rec = new Recorder(); live = new O.TrimMap(); try { navigator.storage?.persist?.(); } catch {} awake(); draw(); }
+let fresh = false, force = false;      // Record tapped by hand: start even with the engine off
+function startRec() { if (rec) return; recWant = true; force = false; lastSaved = null; const old = unfinished && unfinished.demo === demo && Date.now()-unfinished.last < CARRY ? unfinished : null; unfinished = null; rec = new Recorder(old); live = new O.TrimMap(); try { navigator.storage?.persist?.(); } catch {} awake(); draw(); }
 async function stopRec(why) { const r = rec; if (!r) return; rec = null; await r.end(why); lastSaved = {id:r.meta.id, why, fail:r.fail, rows:r.meta.rows}; draw(); if (tab === 'drives') show('drives'); }
 
 // ---------- keep the screen on ----------
-let lock = null, held = '';
+let lock = null, held = '', askedAt = 0;
 async function awake() {
-  if (!connected) return; held = '';
+  if (!connected) return; held = ''; askedAt = Date.now();
   try { if (navigator.wakeLock && document.visibilityState === 'visible') { if (!lock || lock.released) lock = await navigator.wakeLock.request('screen'); held = 'yes'; } } catch {}
-  try { if (navigator.bluetooth?.setScreenDimEnabled) { navigator.bluetooth.setScreenDimEnabled(true); held = held || 'asked'; } } catch {}       // Bluefy's own switch
+  try { if (navigator.bluetooth?.setScreenDimEnabled) { await navigator.bluetooth.setScreenDimEnabled(false); held = held || 'bluefy'; } } catch {}       // Bluefy's own switch: false = don't dim or lock
 }
-document.addEventListener('visibilitychange', () => { if (rec) { if (document.visibilityState === 'hidden') { rec.note('app left the screen'); rec.flush(); } else rec.note('app back on the screen'); } if (document.visibilityState === 'visible') awake(); });
+function back() { shownAt = Date.now(); if (!hiddenAt || !connected) return; const gone = shownAt-hiddenAt; hiddenAt = 0; if (gone < 5000) return; const from = lastAt, r = reader;
+  // a link that slept often looks alive but answers nothing: give it 2.5 s, then start a fresh one
+  setTimeout(() => { if (reader === r && lastAt === from && r.link && stateKind === 'live') { log('link asleep, connecting again'); r.wake(); } }, 2500);
+  if (rec) away = {until:shownAt+20000, secs:(shownAt-from)/1000}; }
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') hiddenAt = Date.now(); else back(); if (rec) { if (document.visibilityState === 'hidden') { rec.note('app left the screen'); rec.flush(); } else rec.note('app back on the screen'); } if (document.visibilityState === 'visible') awake(); });
 addEventListener('pagehide', () => rec && rec.flush());
 
 // ---------- Bluetooth ----------
@@ -48,12 +55,12 @@ const u16 = x => '0000'+x+'-0000-1000-8000-00805f9b34fb';
 const KNOWN = ['fff0','ffe0','18f0'].map(u16).concat(['e7810a71-73ae-499d-8c15-faa9aef0c3f2','49535343-fe7d-4ae5-8fa9-9fafd205e455','6e400001-b5a3-f393-e0a9-e50e24dcca9e'], ['ffe5','ff00','ff10','ff12','ffb0','ffc0','ffd0','ae00','ae30','ae3a','abf0','fee7','dfb0'].map(u16));
 const NAMES = ['OBD','obd','BTLE','ELM','V-LINK','V-Link','IOS-V','VLINK','Vgate','VGATE','VEEPEAK','Veepeak','VIECAR','Viecar','KONNWEI','LELink','Carista','CARISTA','iCar','ICAR','Android-V','SCAN'];
 let device = null;
-async function bleLink() {
+async function bleLink(wait = 15000) {
   const L = {write:null, onText(){}, onClose(){}, close(){ try { device.gatt.disconnect(); } catch {} }};
   let gone = false; const drop = () => { gone = true; L.onClose('The adapter dropped'); }; device.addEventListener('gattserverdisconnected', drop, {once:true});
   const clean = L.close; L.close = () => { device.removeEventListener('gattserverdisconnected', drop); clean(); };
   try {
-    const server = await Promise.race([device.gatt.connect(), O.sleep(15000).then(() => { throw new Error("The adapter doesn't answer"); })]);
+    const server = await Promise.race([device.gatt.connect(), O.sleep(wait).then(() => { throw new Error("The adapter doesn't answer"); })]);
     let svcs; try { svcs = await server.getPrimaryServices(); } catch (e) { if (e.name !== 'NotFoundError') throw e; svcs = []; }
     svcs.sort((a,b) => { const i = s => { const k = KNOWN.indexOf(s.uuid); return k < 0 ? 99 : k; }; return i(a)-i(b); });
     const seen = [], dec = new TextDecoder();
@@ -81,7 +88,7 @@ async function connect(all) {
   if (!navigator.bluetooth?.requestDevice) { $('#how').textContent = window.top !== window.self ? "This demo page can't reach Bluetooth. Try the pretend car here. The real app needs its own web address." : ios ? "This browser can't reach Bluetooth. Open this same page in Bluefy, the free iPhone browser, and tap Connect there." : "This browser can't reach Bluetooth. Open this page in Chrome on Android, with Bluetooth on."; $('#how').className = 'lean'; return; }
   try { device = await navigator.bluetooth.requestDevice(all ? {acceptAllDevices:true,optionalServices:KNOWN} : {filters:[...NAMES.map(n => ({namePrefix:n})), ...KNOWN.slice(0,4).map(s => ({services:[s]}))], optionalServices:KNOWN}); }
   catch (e) { if (e.name !== 'NotFoundError') { $('#how').textContent = 'Bluetooth said no: '+e.message; $('#how').className = 'lean'; } return; }
-  store.set('adapter',{id:device.id,name:device.name||''}); begin(bleLink, false);
+  store.set('adapter',{id:device.id,name:device.name||''}); log('you picked '+(device.name||'an adapter')); begin(() => bleLink(), false);
 }
 // Connect without a tap, where the browser lets a page find an adapter it was allowed to use before.
 let seenAd = null, autoOff = false, trying = false;
@@ -94,10 +101,11 @@ async function tryAuto() {
   let list = []; try { list = await bt.getDevices(); } catch (e) { log('getDevices: '+e.message); }
   const d = list.find(x => x.id === known.id) || list.find(x => known.name && x.name === known.name); log('known adapters: '+list.length+(d ? ', yours is there' : ''));
   if (connected) return; if (!d) { startSay('tap'); return; }
-  device = d; begin(async () => { if (!device.gatt.connected) await hear(device); return bleLink(); }, false);
+  device = d; let n = 0; const from = Date.now();
+  begin(async () => { const wait = [5000,8000,15000][Math.min(n,2)]; if (n++) await hear(device); const l = await bleLink(wait); log('connected by itself after '+((Date.now()-from)/1000).toFixed(1)+' s'); return l; }, false);
 }
 // Some browsers can only reach a remembered adapter after hearing it once.
-async function hear(d) { if (seenAd === d || !d.watchAdvertisements) return; const c = new AbortController(); try { await Promise.race([new Promise((yes,no) => { d.addEventListener('advertisementreceived', () => { seenAd = d; yes(); }, {once:true}); d.watchAdvertisements({signal:c.signal}).catch(no); }), O.sleep(6000)]); } catch (e) { log('watch: '+e.message); } c.abort(); }
+async function hear(d) { if (seenAd === d || !d.watchAdvertisements) return; const c = new AbortController(); try { await Promise.race([new Promise((yes,no) => { d.addEventListener('advertisementreceived', () => { seenAd = d; yes(); }, {once:true}); d.watchAdvertisements({signal:c.signal}).catch(no); }), O.sleep(3000)]); } catch (e) { log('watch: '+e.message); } c.abort(); }
 async function btOff() { try { return (await navigator.bluetooth.getAvailability()) === false; } catch { return false; } }
 function startSay(k) { const n = store.get('adapter',null)?.name || 'your adapter', h = $('#how');
   $('#start h1').textContent = k === 'off' ? 'Bluetooth is off' : k === 'tap' ? 'Tap to connect' : 'Connect to your car'; h.className = '';
@@ -106,17 +114,18 @@ try { navigator.bluetooth?.addEventListener?.('availabilitychanged', () => setTi
 const simOpt = {ms:45}, simT0 = Date.now(); let simNow = null, simDown = 0;
 async function simLink() { await O.sleep(400); if (Date.now() < simDown) throw new Error("Can't reach the adapter"); return simNow = new O.SimLink({...simOpt, t0:simT0, offset:20}); }
 function begin(open, isDemo) { reader?.end(); autoOff = false;
-  demo = isDemo; connected = true; recWant = cfg.autorec; now = {}; at = {}; trend = []; codesRes = null; alarms = new O.Alarms(lim); live = new O.TrimMap(); lastAt = 0;
+  demo = isDemo; connected = true; recWant = cfg.autorec; now = {}; at = {}; trend = []; hist = new GRAPH.Hist(660); gs.src = 'live'; gs.end = gs.cur = null; codesRes = null; alarms = new O.Alarms(lim); live = new O.TrimMap(); lastAt = 0; begunAt = Date.now(); told = false;
   reader = new O.Reader({open, onData, onState:(k,t) => { if (t !== stateText) log(t); stateKind = k; stateText = t; if (k === 'fatal') { stopRec('no usable adapter'); connected = false; } draw(); }, log});
   const r = reader; r.run().catch(e => log(e.message)); awake(); show('live');
 }
-async function disconnect() { autoOff = true; reader?.end(); reader = null; connected = false; ac = null; await stopRec('disconnected'); stateKind = ''; stateText = 'Not connected'; try { lock?.release(); } catch {} show('live'); }
+async function disconnect() { autoOff = true; log('disconnected by you'); reader?.end(); reader = null; connected = false; ac = null; await stopRec('disconnected'); stateKind = ''; stateText = 'Not connected'; try { lock?.release(); lock = null; } catch {} try { navigator.bluetooth?.setScreenDimEnabled?.(true); } catch {} show('live'); }
 
 // ---------- every reading ----------
 function onData(v) {
   const ms = Date.now(), t = ms/1000; for (const k in v) { now[k] = v[k]; at[k] = ms; } lastAt = ms;
-  if (recWant && !rec) startRec();
-  if (rec) rec.data(v); live.add(t,v);
+  if (!told && lastAt-begunAt > 0 && 'coolant_c' in now) { told = true; log('first values '+JSON.stringify(now)); }
+  if (recWant && !rec && (force || now.rpm > 0)) startRec();
+  if (rec) rec.data(v); live.add(t,v); hist.add(t,v); hist.marks(t,marks);
   if ('stft' in v && 'ltft' in now) { trend.push([ms, now.stft+now.ltft]); while (trend[0][0] < ms-60000) trend.shift(); }
   alarms.add(t,v,now); ring();
   if (ac) { const p = ac.phase; ac.add(t,v,now); if (ac.phase !== p) { beep(ac.phase === 'done' ? 3 : 2); if (ac.phase === 'done') { ac.res = ac.result(); if (rec) rec.note(ac.res.d === undefined ? 'AC test: not enough readings' : `AC test: on ${ac.res.on.toFixed(1)} off ${ac.res.off.toFixed(1)} difference ${ac.res.d.toFixed(1)} ${ac.res.ok?'fair':'not fair'}`); } if (tab === 'check') show('check'); } }
@@ -132,7 +141,7 @@ const avgTot = () => { const a = trend.filter(x => x[0] > Date.now()-3000); retu
 const TILES = [['rpm','Engine rpm','',0],['load','Load','%',0],['map_kpa','Manifold','kPa',0],['speed','Speed','km/h',0],['coolant_c','Coolant','°C',0],['volts','Charging','V',1],['throttle','Throttle','%',0],['intake_c','Intake air','°C',0],['o2s1_v','O2 sensor','V',2]];
 const tile = (k,n,u,d) => `<div class="num" data-n="${k}"><span>${n}</span><b></b></div>`;
 $('#trims').innerHTML = tile('stft','Short trim')+tile('ltft','Long trim'); $('#tiles').innerHTML = TILES.map(t => tile(...t)).join('');
-let barKey = '';
+let barKey = '', acCan = null;
 function draw() {
   const ago = lastAt ? (Date.now()-lastAt)/1000 : 1e9, flowing = connected && stateKind === 'live' && ago < 5;
   document.documentElement.dataset.look = cfg.look === 'auto' ? (matchMedia('(prefers-color-scheme: dark)').matches ? 'night' : 'day') : cfg.look;
@@ -144,19 +153,23 @@ function draw() {
   const b = [];
   if (rec?.fail) b.push(['',rec.fail+'.']);
   if (connected && !flowing && ['lost','noign','live'].includes(stateKind)) b.push(['',(rec ? 'Recording is paused. ' : '')+(stateKind === 'live' ? 'No readings from the car.' : stateText.replace(/\.$/,'')+'.')+(rec ? ' Everything up to '+dur((rec.meta.last-rec.meta.start)/1000)+' is saved.' : '')]);
+  if (connected && !demo && !lastAt && ['busy','lost'].includes(stateKind) && Date.now()-begunAt > 7000) b.push(['wait','Still trying to reach '+(device?.name||'the adapter')+'.','again','Pick it again']);
   if (stateKind === 'fatal') b.push(['',stateText+'. Copy the adapter details in Settings and send them to Claude.','bye','OK']);
   if (flowing) { const quiet = Date.now() < quietTill;
     if (alarms.on.hot) b.push(['',`Coolant is at ${Math.round(now.coolant_c)} °C. Stop somewhere safe and let the engine cool.`,'hush',quiet?'Quiet':'Mute']);
     if (alarms.on.lean) b.push(['',`Lean for ${lim.leanS} seconds: ${sg(alarms.leanAvg||0)}% on average. Ease off the throttle.`,'hush',quiet?'Quiet':'Mute']);
     if (alarms.on.volts) b.push(['',`Charging voltage is low: ${now.volts.toFixed(1)} V.`,'hush',quiet?'Quiet':'Mute']); }
+  if (away && rec && flowing) { if (Date.now() < away.until) b.push(['wait',`The page was off screen, so ${dur(away.secs)} is missing. Recording the same drive again.`]); else away = null; }
+  if (flowing && now.rpm === 0) b.push(['wait', rec ? "The engine is off, so this recording can't show anything about the mix." : recWant ? 'The engine is off. Recording starts by itself when the engine does.' : 'The engine is off. Start it to see trims.']);
+  if (fresh && !rec) b.push(['wait','A newer version of the app is ready.','reload','Reload']);
   if (lastSaved) b.push([lastSaved.fail?'':'good', lastSaved.fail ? 'The end of the drive could not be saved. '+lastSaved.fail+'.' : `Recording stopped (${lastSaved.why}). The drive is saved.`, 'send', 'Send file'],);
   const key = JSON.stringify(b); if (key !== barKey) { barKey = key; $('#bars').innerHTML = b.map(x => `<div class="${x[0]}"><span>${esc(x[1])}</span>${x[2] ? `<button data-b="${x[2]}">${x[3]}</button>` : ''}${x[2] === 'send' ? '<button data-b="shut" aria-label="Close">Close</button>' : ''}</div>`).join(''); }
-  if (tab === 'live' && connected) drawLive(flowing); if (tab === 'map') mapTick(); if (tab === 'check' && ac) acTick();
+  if (tab === 'live' && connected) drawLive(flowing); if (tab === 'map') mapTick(); if (tab === 'graph') drawGraph(); if (tab === 'check') { const can = stateKind === 'live' && now.rpm > 0; if (ac) acTick(); else if (can !== acCan) { acCan = can; showCheck(); } }
 }
 function drawLive() {
   const tot = avgTot(), [cls,say] = O.verdict(now,tot); $('#say').textContent = say; $('#say').className = cls;
-  $('#tot').className = cls; $('#tot').innerHTML = tot === null ? '–' : sg(tot)+'<small>%</small>'; $('#tl').textContent = 'Total trim, last 3 s';
-  const w = Math.min(25,Math.abs(tot||0))*2, s = $('#scale b'); s.parentNode.className = cls; s.style.cssText = tot >= 0 ? `left:50%;width:${w}%` : `right:50%;width:${w}%`;
+  $('#tot').className = cls; $('#tot').innerHTML = tot === null || now.rpm === 0 ? '–' : sg(tot)+'<small>%</small>'; $('#tl').textContent = 'Total trim, last 3 s';
+  const w = now.rpm === 0 ? 0 : Math.min(25,Math.abs(tot||0))*2, s = $('#scale b'); s.parentNode.className = cls; s.style.cssText = tot >= 0 ? `left:50%;width:${w}%` : `right:50%;width:${w}%`;
   for (const e of $$('[data-n]')) { const k = e.dataset.n, T = TILES.find(x => x[0] === k), old = Date.now()-(at[k]||0); const b = e.lastElementChild;
     b.innerHTML = !(k in now) || old > 20000 ? '–' : T ? now[k].toFixed(T[3]).replace(/\B(?=(\d{3})+$)/,',')+' <small>'+T[2]+'</small>' : sg(now[k],1)+' <small>%</small>';
     e.classList.toggle('old', old > 8000); e.classList.toggle('bad', (k === 'coolant_c' && !!alarms.on.hot) || (k === 'volts' && !!alarms.on.volts)); }
@@ -171,6 +184,47 @@ function drawMarks() {
   $('#mapname').innerHTML = '<span>Map</span>'+cfg.maps.slice(-3).map(m => `<button data-m="${esc(m)}" aria-pressed="${marks.map === m}">${esc(m)}</button>`).join('')+'<button data-m="" aria-label="Add a map name">Add</button>';
 }
 function mark(k,v) { marks[k] = marks[k] === v ? '' : v; if (k === 'map') { cfg.lastMap = marks.map; save(); } if (rec) rec.note('mark '+k+' '+(marks[k]||'none')); drawMarks(); }
+
+// ---------- graph ----------
+// end = right edge while paused (null = live). cur = the moment under the finger.
+const gs = {src:'live', span:120, end:null, cur:null, hist:null}; const SPANS = [[30,'30 s'],[120,'2 min'],[600,'10 min']];
+if (!Array.isArray(cfg.sig) || !cfg.sig.length) cfg.sig = ['total','rpm','map_kpa','speed'];
+const gh = () => gs.src === 'live' ? hist : gs.hist;
+async function showGraph() {
+  const ds = await allDrives().catch(() => []); $('#gsrc').innerHTML = [['live','Live now'],...ds.map(d => [d.id,nameOf(d)])].map(x => `<option value="${esc(x[0])}" ${x[0] === gs.src ? 'selected' : ''}>${esc(x[1])}</option>`).join('');
+  graphBar(); drawGraph(true);
+}
+function graphBar() {
+  const h = gh(), saved = gs.src !== 'live'; $('#gspan').innerHTML = SPANS.concat(saved ? [[0,'All']] : []).map(([s,l]) => `<button data-span="${s}" aria-pressed="${gs.span === s}">${l}</button>`).join('');
+  $('#gpause').hidden = saved; $('#gpause').textContent = gs.end === null ? 'Pause' : 'Go live'; $('#gpause').className = gs.end === null ? '' : 'main';
+  const have = Object.keys(GRAPH.LANES).filter(k => (h && h.s[k]) || (!h || !h.t1) && ['total','stft','ltft','rpm','map_kpa','load','speed','throttle','o2s1_v'].includes(k) || cfg.sig.includes(k));
+  $('#gsig').innerHTML = have.map(k => `<button data-sig="${k}" aria-pressed="${cfg.sig.includes(k)}">${GRAPH.LANES[k][0]}</button>`).join(''); gs.have = h ? Object.keys(h.s).length : 0;
+}
+async function openGraph(id) {
+  gs.src = id; gs.cur = null; gs.end = null; gs.hist = null;
+  if (id !== 'live') { if (rec && rec.meta.id === id) await rec.flush(); const h = new GRAPH.Hist(); O.eachRow(await csvOf(id), (t,v,m) => { h.marks(t,m); h.add(t,v); }); if (gs.src !== id) return; gs.hist = h; gs.span = 0; } else if (!gs.span) gs.span = 120;
+  graphBar(); drawGraph(true);
+}
+function range() {
+  const h = gh(); if (!h) return null; if (gs.src !== 'live') { const b = Math.max(h.t1||1,1), s = gs.span && gs.span < b ? gs.span : b, e = gs.end === null ? s : Math.max(s,Math.min(b,gs.end)); return [e-s,e,0,b,s]; }
+  const n = Date.now()/1000, e = gs.end === null ? n : gs.end; return [e-gs.span,e,h.t0,h.t1,gs.span];
+}
+let gAt = 0, gCost = 0;
+function drawGraph(force) {
+  const h = gh(), R = range(), c = $('#gc'); if (!h || !R) return; if (gs.have !== Object.keys(h.s).length) graphBar();
+  const frozen = gs.src !== 'live' || gs.end !== null; if (!force && (frozen || Date.now()-gAt < Math.max(240,gCost*12))) return; gAt = Date.now(); const p0 = performance.now();
+  const box = $('main').clientHeight, wide = innerWidth >= 720, n = cfg.sig.length, H = Math.max(Math.min(box-(wide ? 90 : 120), n*190), n*(wide ? 74 : 88)+42); if (c.style.height !== H+'px') c.style.height = H+'px';
+  const cs = getComputedStyle(document.documentElement), col = k => cs.getPropertyValue(k).trim(), saved = gs.src !== 'live', edge = R[1];
+  const label = t => saved ? dur(t) : gs.end === null && Math.abs(t-edge) < .5 ? 'Now' : new Date(t*1000).toTimeString().slice(0,8);
+  GRAPH.draw(c, h, {keys:cfg.sig, from:R[0], to:R[1], cur:gs.cur, label, ink:col('--ink'), dim:col('--dim'), line:col('--line'), fill:col('--fill'), accent:col('--rich'), back:col('--bg')});
+  const sl = $('#gpos'), lo = R[2]+R[4], hi = saved ? R[3] : Math.max(R[3]||0,gs.end||0); sl.hidden = !frozen || !(hi > lo+.5); if (!sl.hidden && document.activeElement !== sl) sl.value = (R[1]-lo)/(hi-lo)*1000;
+  $('#gsay').textContent = !h.t1 ? (connected ? 'Waiting for readings.' : 'Connect to the car to see it live, or pick a saved drive below.') : gs.cur !== null ? '' : 'Touch the graph to read the values at one moment.'; $('#gsay').hidden = !$('#gsay').textContent;
+  gCost = performance.now()-p0;
+}
+{ const c = $('#gc'); let down = false; const move = e => { const R = range(); if (!R || !gh()?.t1) return; if (gs.src === 'live' && gs.end === null) { gs.end = R[1]; graphBar(); } const Q = range(); gs.cur = GRAPH.timeAt(c, e.clientX-c.getBoundingClientRect().left, Q[0], Q[1]); drawGraph(true); };
+  c.addEventListener('pointerdown', e => { down = true; try { c.setPointerCapture(e.pointerId); } catch {} move(e); }); c.addEventListener('pointermove', e => { if (down) move(e); }); for (const x of ['pointerup','pointercancel']) c.addEventListener(x, () => down = false);
+  $('#gpos').addEventListener('input', e => { const R = range(), lo = R[2]+R[4], hi = gs.src !== 'live' ? R[3] : Math.max(R[3],gs.end||0); gs.end = lo+(hi-lo)*e.target.value/1000; gs.cur = null; drawGraph(true); }); }
+addEventListener('resize', () => tab === 'graph' && drawGraph(true));
 
 // ---------- map and compare ----------
 const sel = {src:'live',a:'',b:'',mode:'map',fa:'',fb:''}; let grid = null, cmp = null, cellSay = '';
@@ -210,7 +264,7 @@ function codesHtml() {
     return `<p style="margin-bottom:4px"><b>${m.who}:</b> ${all.size ? all.size+(all.size === 1 ? ' code' : ' codes') : 'no codes'}</p>`+[...all].map(([c,l]) => `<p><span class="code">${c}</span><br>${esc(dname(c))}<br><span class="dim">${l.join(', ')}</span></p>`).join(''); }).join('');
 }
 function acHtml() {
-  if (!ac) return `<p>Shows how much AC load changes the trim: 3 minutes with AC on, then 3 minutes off. Keep the same steady speed, or stay parked and idling.</p><button class="main" data-a="acgo" ${stateKind === 'live' ? '' : 'disabled'}>Start AC test</button>${stateKind === 'live' ? '' : '<p class="dim" style="margin-top:8px">Connect to the car first.</p>'}`;
+  if (!ac) return `<p>Shows how much AC load changes the trim: 3 minutes with AC on, then 3 minutes off. Keep the same steady speed, or stay parked and idling.</p><button class="main" data-a="acgo" ${stateKind === 'live' && now.rpm > 0 ? '' : 'disabled'}>Start AC test</button>${stateKind !== 'live' ? '<p class="dim" style="margin-top:8px">Connect to the car first.</p>' : now.rpm > 0 ? '' : '<p class="dim" style="margin-top:8px">Start the engine first.</p>'}`;
   if (ac.phase === 'ready') return `<p><b>Turn the AC on</b>, settle at a steady speed, then tap the button.</p><div class="row"><button class="main" data-a="acon">AC is on</button><button data-a="acno">Cancel</button></div>`;
   if (ac.phase === 'switch') return `<p><b>Turn the AC off</b> and keep the same speed, then tap the button.</p><div class="row"><button class="main" data-a="acoff">AC is off</button><button data-a="acno">Cancel</button></div>`;
   if (ac.phase !== 'done') return `<p>AC ${ac.phase}. Hold the speed steady.</p><div class="big" id="acleft"></div><p id="acnow" class="dim"></p><button data-a="acno">Cancel</button>`;
@@ -224,7 +278,7 @@ function acTick() { const e = $('#acleft'); if (!e || !ac) return; e.textContent
 let asking = '', openText = null;
 async function showDrives() {
   let ds; try { ds = await allDrives(); } catch { $('#drives').innerHTML = "<h2>This browser won't let the app save drives</h2><p>Leave private browsing, then open the page again.</p>"; return; }
-  $('#drives').innerHTML = ds.length ? ds.map(d => { const on = rec && rec.meta.id === d.id, m = on ? rec.meta : d; return `<div class="card"><h2>${esc(nameOf(m))}</h2><p class="dim" style="margin-bottom:8px">${m.rows.toLocaleString('en')} readings${m.gaps ? `, ${m.gaps} ${m.gaps === 1 ? 'gap' : 'gaps'} (${dur(m.lost)} missing)` : ', no gaps'}${on ? '. Recording now' : m.done ? '' : '. Cut off, but saved up to that point'}</p><div class="row"><button class="main" data-send="${esc(d.id)}">Send file</button><button data-see="${esc(d.id)}">See map</button>${on ? '' : asking === d.id ? `<button data-del="${esc(d.id)}" style="border-color:var(--warn);color:var(--warn)">Delete for good</button><button data-del="">Keep</button>` : `<button data-ask="${esc(d.id)}">Delete</button>`}</div>${openText === d.id ? `<p style="margin:10px 0 8px">No file? Copy the drive and paste it in the chat.</p><button data-copy="${esc(d.id)}">Copy drive</button>` : ''}</div>`; }).join('')+'<p class="dim">Drives live only in this browser. Clearing its data deletes them, so send the ones you want to keep.</p>' : '<h2>No drives yet</h2><p>A drive starts recording by itself once the car answers. You can switch that off in Settings.</p>';
+  $('#drives').innerHTML = ds.length ? ds.map(d => { const on = rec && rec.meta.id === d.id, m = on ? rec.meta : d; return `<div class="card"><h2>${esc(nameOf(m))}</h2><p class="dim" style="margin-bottom:8px">${m.rows.toLocaleString('en')} readings${m.gaps ? `, ${m.gaps} ${m.gaps === 1 ? 'gap' : 'gaps'} (${dur(m.lost)} missing)` : ', no gaps'}${on ? '. Recording now' : m.done ? '' : '. Cut off, but saved up to that point'}</p><div class="row"><button class="main" data-send="${esc(d.id)}">Send file</button><button data-graph="${esc(d.id)}">Graph</button><button data-see="${esc(d.id)}">Map</button>${on ? '' : asking === d.id ? `<button data-del="${esc(d.id)}" style="border-color:var(--warn);color:var(--warn)">Delete for good</button><button data-del="">Keep</button>` : `<button data-ask="${esc(d.id)}">Delete</button>`}</div>${openText === d.id ? `<p style="margin:10px 0 8px">No file? Copy the drive and paste it in the chat.</p><button data-copy="${esc(d.id)}">Copy drive</button>` : ''}</div>`; }).join('')+'<p class="dim">Drives live only in this browser. Clearing its data deletes them, so send the ones you want to keep.</p>' : '<h2>No drives yet</h2><p>A drive starts recording by itself once the engine runs. You can switch that off in Settings.</p>';
 }
 const ready = {};
 async function send(id) {
@@ -241,41 +295,46 @@ function showSet() {
   const f = (k,l,n) => `<label>${l}<input id="lim-${k}" inputmode="decimal" type="number" step="${n}" value="${lim[k]}"></label>`;
   $('#set').innerHTML = `<div class="wide"><div class="card"><h2>Warnings</h2><p>A warning needs the problem to last, so a single trim spike never sets it off.</p><div class="two">${f('lean','Lean above (total trim, %)',1)}${f('leanS','For this many seconds',5)}${f('hot','Coolant at or above (°C)',1)}${f('volts','Charging below (V)',.1)}</div><p class="dim" style="margin-top:10px">Repair guides call total trim near 20% a large correction, and charging below 13 V a fault to check. A normal charge is 13.5 to 14.5 V. The 105 °C coolant limit is an estimate, not a Mitsubishi figure.</p><div class="row"><button data-a="limreset">Back to the usual limits</button></div></div>
 <div class="card"><h2>Sound</h2>${seg('sound',[[true,'On'],[false,'Off']])}<p style="margin-top:8px"><button data-a="test">Test the sound</button></p><p class="dim">On an iPhone, turn silent mode off. When the app connects by itself, tap the screen once so the sound can play.</p></div>
-<div class="card"><h2>Recording</h2>${seg('autorec',[[true,'Starts by itself'],[false,'Only when I tap Record']])}<p class="dim" style="margin-top:8px">${!connected ? 'Keep this page open and on screen while you drive.' : held === 'yes' ? 'The screen is being kept on. Keep this page open while you drive.' : "I can't be sure the screen stays on here. Set Auto-Lock to Never for the drive, and keep this page open."}</p></div>
+<div class="card"><h2>Recording</h2>${seg('autorec',[[true,'Starts by itself'],[false,'Only when I tap Record']])}<p class="dim" style="margin-top:8px">${!connected ? 'Keep this page open and on screen while you drive.' : held === 'yes' ? 'The screen is being kept on. Keep this page open while you drive.' : held === 'bluefy' ? 'Bluefy was asked to keep the screen on. If it still goes dark, set Auto-Lock to Never for the drive.' : "I can't be sure the screen stays on here. Set Auto-Lock to Never for the drive, and keep this page open."}</p></div>
 <div class="card"><h2>Screen</h2>${seg('look',[['auto','Auto'],['day','Day'],['night','Night']])}</div>
-<div class="card"><h2>Adapter</h2><div class="row">${connected ? '<button data-a="bye">Disconnect</button>' : ''}${store.get('adapter',null) ? '<button data-a="forget">Forget my adapter</button>' : ''}<button data-a="details">Copy adapter details</button></div><p class="dim" id="copied" style="margin-top:8px">${connected && reader?.rate ? reader.rate.toFixed(1)+' readings of trim, rpm and pressure a second.' : 'Useful if the adapter won\'t connect.'}</p></div></div>`;
+<div class="card"><h2>Adapter</h2><div class="row">${connected ? '<button data-a="bye">Disconnect</button>' : ''}${store.get('adapter',null) ? '<button data-a="forget">Forget my adapter</button>' : ''}<button data-a="details">Copy adapter details</button></div><p class="dim" id="copied" style="margin-top:8px">${connected && reader?.rate ? reader.rate.toFixed(1)+' readings of trim, rpm and pressure a second.' : 'Useful if the adapter won\'t connect.'}</p><p class="dim">Version ${VER}</p></div></div>`;
 }
 async function copy(t, el) { let ok = false; try { await navigator.clipboard.writeText(t); ok = true; } catch { const a = document.createElement('textarea'); a.value = t; document.body.append(a); a.select(); try { ok = document.execCommand('copy'); } catch {} a.remove(); } if (el) el.textContent = ok ? 'Copied' : "Copying didn't work here"; }
 
 // ---------- taps ----------
 function show(t) { tab = t; const st = t === 'live' && !connected; for (const s of $$('main>section')) s.hidden = st ? s.id !== 'start' : s.id !== t; $$('nav button').forEach(b => b.dataset.tab === t ? b.setAttribute('aria-current','page') : b.removeAttribute('aria-current')); $('main').scrollTop = 0; cellSay = '';
-  if (t === 'live') drawMarks(); if (t === 'map') showMap(); if (t === 'check') showCheck(); if (t === 'drives') showDrives(); if (t === 'set') showSet(); draw(); }
+  if (t === 'live') drawMarks(); if (t === 'graph') showGraph(); if (t === 'map') showMap(); if (t === 'check') showCheck(); if (t === 'drives') showDrives(); if (t === 'set') showSet(); draw(); }
 document.addEventListener('click', async e => {
   const b = e.target.closest('button,td[data-c]'); if (!b) return; sound(); const d = b.dataset;
   if (d.tab) { asking = ''; openText = null; show(d.tab); }
   else if (b.id === 'go') connect(false); else if (b.id === 'goall') connect(true); else if (b.id === 'sim') begin(simLink, true);
-  else if (b.id === 'rec') { if (rec) { recWant = false; stopRec('you tapped Stop'); } else { recWant = true; if (stateKind === 'live') startRec(); } }
-  else if (d.b === 'hush') { quietTill = Date.now()+600000; draw(); } else if (d.b === 'shut') { lastSaved = null; draw(); } else if (d.b === 'send') { const id = lastSaved.id; lastSaved = null; send(id); draw(); } else if (d.b === 'bye' || d.a === 'bye') disconnect();
+  else if (b.id === 'rec') { if (rec) { recWant = false; stopRec('you tapped Stop'); } else { recWant = force = true; if (stateKind === 'live') startRec(); } }
+  else if (d.b === 'reload') location.reload(); else if (d.b === 'again') connect(false); else if (d.b === 'hush') { quietTill = Date.now()+600000; draw(); } else if (d.b === 'shut') { lastSaved = null; draw(); } else if (d.b === 'send') { const id = lastSaved.id; lastSaved = null; send(id); draw(); } else if (d.b === 'bye' || d.a === 'bye') disconnect();
   else if (b.closest('[data-k]')) mark(b.closest('[data-k]').dataset.k, d.v);
   else if ('m' in d) { if (d.m) mark('map',d.m); else { $('#mapname').innerHTML = '<span>Map</span><input id="newmap" maxlength="12" placeholder="v11" aria-label="Map name"><button id="addmap" style="flex:none;padding:8px 16px">Save</button>'; $('#newmap').focus(); } }
   else if (b.id === 'addmap') { const n = $('#newmap').value.replace(/[,"\r\n=]/g,' ').trim(); if (n) { cfg.maps = cfg.maps.filter(x => x !== n).concat(n); marks.map = ''; mark('map',n); save(); } drawMarks(); }
+  else if (d.span) { gs.span = +d.span; gs.cur = null; graphBar(); drawGraph(true); }
+  else if (d.sig) { const on = cfg.sig.includes(d.sig); if (!on) cfg.sig = Object.keys(GRAPH.LANES).filter(k => k === d.sig || cfg.sig.includes(k)); else if (cfg.sig.length > 1) cfg.sig = cfg.sig.filter(k => k !== d.sig); save(); graphBar(); drawGraph(true); }
+  else if (b.id === 'gpause') { gs.end = gs.end === null ? Date.now()/1000 : null; gs.cur = null; graphBar(); drawGraph(true); }
+  else if (d.graph) { await openGraph(d.graph); show('graph'); }
   else if (d.mode) { sel.mode = d.mode; showMap(); }
   else if (d.c) { const [i,j] = d.c.split(',').map(Number), where = `${O.RPM[i].toLocaleString('en')} rpm, ${O.KPA[j]-5} to ${O.KPA[j]+5} kPa`; const c = (sel.mode === 'map' ? grid : cmp)?.cells[d.c]; cellSay = where; $('#cell').innerHTML = `<b>${where}:</b> `+(!c ? 'no readings.' : sel.mode === 'map' ? `${sg((c.st+c.lt)/c.n,1)}% total. Short ${sg(c.st/c.n,1)}, long ${sg(c.lt/c.n,1)}, from ${c.n} readings.` : `${sg(c.a,1)}% then ${sg(c.b,1)}%.`); }
   else if (d.a === 'codes') { b.disabled = true; b.textContent = 'Reading'; try { codesRes = await reader.codes(); if (rec) rec.note('codes '+codesRes.map(m => m.who+': '+[...new Set([...(m.stored||[]),...(m.pending||[])])].join(' ')).join('; ')); } catch (x) { codesRes = {err:x.message}; } if (tab === 'check') showCheck(); }
   else if (d.a === 'acgo') { ac = new O.AcTest(testSecs, Math.min(20,testSecs/4)); ac.phase = 'ready'; showCheck(); } else if (d.a === 'acon') { ac.phase = 'on'; if (marks.ac !== 'on') mark('ac','on'); showCheck(); } else if (d.a === 'acoff') { ac.next(); if (marks.ac !== 'off') mark('ac','off'); showCheck(); } else if (d.a === 'acno') { ac = null; showCheck(); }
   else if (d.send) send(d.send); else if (d.copy) copy(await csvOf(d.copy), b); else if (d.see) { sel.mode = 'map'; sel.src = d.see; sel.fa = ''; show('map'); } else if (d.ask) { asking = d.ask; showDrives(); }
-  else if ('del' in d) { asking = ''; if (d.del) await tx(['drives','parts'],'readwrite', t => { t.objectStore('drives').delete(d.del); const q = t.objectStore('parts').index('drive').openCursor(d.del); q.onsuccess = () => { const c = q.result; if (c) { c.delete(); c.continue(); } }; }); if (sel.src === d.del) sel.src = 'live'; if (sel.a === d.del) sel.a = ''; if (sel.b === d.del) sel.b = ''; showDrives(); }
-  else if (d.s) { cfg[d.s] = JSON.parse(d.v); if (d.s === 'autorec') recWant = cfg.autorec; save(); showSet(); draw(); } else if (d.a === 'limreset') { Object.assign(lim,O.LIMITS); save(); showSet(); } else if (d.a === 'test') beep(); else if (d.a === 'forget') { store.set('adapter',null); try { device?.forget?.(); } catch {} await disconnect(); startSay(''); } else if (d.a === 'details') copy('Adapter: '+(device?.name||'none')+'\n'+navigator.userAgent+'\n'+logs.join('\n'), $('#copied'));
+  else if ('del' in d) { asking = ''; if (d.del) await tx(['drives','parts'],'readwrite', t => { t.objectStore('drives').delete(d.del); const q = t.objectStore('parts').index('drive').openCursor(d.del); q.onsuccess = () => { const c = q.result; if (c) { c.delete(); c.continue(); } }; }); if (gs.src === d.del) openGraph('live'); if (sel.src === d.del) sel.src = 'live'; if (sel.a === d.del) sel.a = ''; if (sel.b === d.del) sel.b = ''; showDrives(); }
+  else if (d.s) { cfg[d.s] = JSON.parse(d.v); if (d.s === 'autorec') recWant = cfg.autorec; save(); showSet(); draw(); } else if (d.a === 'limreset') { Object.assign(lim,O.LIMITS); save(); showSet(); } else if (d.a === 'test') beep(); else if (d.a === 'forget') { store.set('adapter',null); try { device?.forget?.(); } catch {} await disconnect(); startSay(''); } else if (d.a === 'details') copy('Adapter: '+(device?.name||'none')+'\n'+navigator.userAgent+'\nVersion '+VER+'\n'+logs.join('\n')+'\nNow: '+stateText+(reader?.rate ? ', '+reader.rate.toFixed(1)+' rounds a second' : '')+(lastAt ? ', last reading '+((Date.now()-lastAt)/1000).toFixed(1)+' s ago\nLatest values: '+JSON.stringify(now) : ', no readings yet')+(rec ? '\nRecording: '+rec.meta.rows+' readings, '+rec.meta.gaps+' gaps' : ''), $('#copied'));
 });
 document.addEventListener('change', e => { const i = e.target.id, v = e.target.value; if (i.startsWith('lim-')) { const k = i.slice(4), r = {lean:[8,50],leanS:[10,300],hot:[90,130],volts:[11,14.5]}[k]; if (v !== '' && isFinite(v)) lim[k] = Math.min(r[1],Math.max(r[0],+v)); e.target.value = lim[k]; save(); }
+  if (i === 'gsrc') openGraph(v);
   const m = {src:'src',fa:'fa',ca:'a',cb:'b',cfa:'fa',cfb:'fb'}[i]; if (m) { sel[m] = v; cellSay = ''; showMap(); } });
 let testSecs = 180;
 // A long silence ends the drive, so the file is whole. New readings after that start a new one.
-setInterval(() => { if (rec && Date.now()-(rec.lastRow||rec.meta.start) > 600000) stopRec('no readings for 10 minutes'); draw(); if (connected && document.visibilityState === 'visible' && (!lock || lock.released)) awake(); }, 250);
+setInterval(() => { if (rec && Date.now()-(rec.lastRow||rec.meta.start) > CARRY && document.visibilityState === 'visible' && Date.now()-shownAt > 20000) stopRec('no readings for 30 minutes'); draw(); if (connected && document.visibilityState === 'visible' && (!lock || lock.released) && Date.now()-askedAt > 15000) awake(); }, 250);
 // hooks for tests, only ever for the pretend car
-window.pretend = { opt:simOpt, drop(ms = 0) { simDown = Date.now()+ms; simNow?.drop(); }, set(o) { Object.assign(simOpt,o); if (simNow) Object.assign(simNow.o,o); }, secs(n) { testSecs = n; }, get rec() { return rec; } };
+window.pretend = { get g() { return {cost:gCost, rate:reader?.rate, gs, n:Object.fromEntries(Object.entries(gh()?.s||{}).map(([k,s]) => [k,s.t.length]))}; }, opt:simOpt, sleep() { simNow.o.mute = true; }, drop(ms = 0) { simDown = Date.now()+ms; simNow?.drop(); }, set(o) { Object.assign(simOpt,o); if (simNow) Object.assign(simNow.o,o); }, secs(n) { testSecs = n; }, get rec() { return rec; } };
 show('live'); autoConnect();
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') autoConnect(); });
 setInterval(() => { if (!connected && document.visibilityState === 'visible' && $('#start h1').textContent === 'Bluetooth is off') autoConnect(); }, 4000);
-if ('serviceWorker' in navigator && location.protocol === 'https:' && window.top === window.self) navigator.serviceWorker.register('sw.js').catch(() => {});
+if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost') && window.top === window.self) { const had = navigator.serviceWorker.controller; navigator.serviceWorker.register('sw.js').catch(() => {}); if (had) navigator.serviceWorker.addEventListener('controllerchange', () => { fresh = true; draw(); }); }
 }

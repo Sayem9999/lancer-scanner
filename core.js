@@ -83,6 +83,7 @@ class Elm {
 class Reader {
   constructor({open, onData, onState, log}) { Object.assign(this, {open, onData, onState, log: log || (()=>{})}); this.stop = false; this.jobs = []; this.rate = 0; }
   state(kind, text) { this.kind = kind; this.onState(kind, text); }
+  wake() { if (this.elm && !this.elm.dead) this.link.onClose('The adapter went quiet'); }
   end() { this.stop = true; try { this.link && this.link.close(); } catch {} }
   async run() {
     let tries = 0;
@@ -91,7 +92,8 @@ class Reader {
         this.state(tries ? 'lost' : 'busy', tries ? 'Adapter lost. Reconnecting' : 'Connecting to the adapter');
         this.link = await this.open(); this.silent = 0;
         await this.session(() => { tries = 0; });
-      } catch (e) {
+      } catch (x) {
+        const e = x && x.message ? x : new Error(typeof x === 'string' && x ? x : 'The adapter dropped');     // Bluefy can throw nothing at all
         if (this.stop) break;
         this.log('dropped: ' + e.message);
         if (e.fatal) { this.state('fatal', e.message); this.jobs.splice(0).forEach(j => j.no(e)); break; }
@@ -129,6 +131,7 @@ class Reader {
     this.log('supported ' + [...have].map(hx).join(' '));
     const fg = await this.groups(FAST.filter(p => have.has(p)));
     const sg = await this.groups(PIDS.map(p => p.id).filter(p => have.has(p) && !FAST.includes(p)));
+    this.log('questions: '+fg.length+' fast, '+sg.length+' slow');
     let si = 0, empty = 0, slowAt = 0, n = 0, t0 = Date.now();
     while (!this.stop) {
       if (this.jobs.length) { const j = this.jobs.shift(); try { j.yes(await this.readCodes()); } catch (e) { j.no(e); throw e; } }
@@ -251,6 +254,7 @@ class AcTest {
 
 // What the mix looks like, in words. tot = short + long trim, averaged over a few seconds.
 function verdict(v, tot) {
+  if (v.rpm === 0) return ['wait','Engine is off'];
   if (tot === null || v.coolant_c === undefined) return ['wait','Waiting for readings'];
   if (v.coolant_c < 80) return ['wait','Engine still warming up'];
   if (v.fuel_status !== undefined && v.fuel_status !== 2) return ['wait','Engine not correcting right now'];
@@ -267,6 +271,7 @@ class SimLink {
     let i = 0; while (K[i+1][0] < c) i++; const a = K[i], b = K[i+1], f = (c-a[0])/(b[0]-a[0]), m = k => a[k]+(b[k]-a[k])*f;
     const rpm = m(1)+n(18,1.9), map = m(2)+n(1.2,1.3), moving = m(3) > 3;
     const lean = rpm < 1000 ? 5 : rpm < 1250 ? 8 : rpm < 2200 && map < 75 ? 13 : map > 75 ? 6 : 8, lt = moving ? 5.5 : 4;
+    if (o.engine === false) return { 0x0C:0, 0x06:0, 0x07:5.5, 0x0B:102, 0x04:0, 0x0D:0, 0x05:60, 0x0F:36, 0x11:13, 0x0E:5, 0x03:1, 0x14:.45, 0x15:.45, 0x42:12.6 };
     return { 0x0C:rpm, 0x06:lean-lt+n(1.8,2.3), 0x07:lt, 0x0B:map, 0x04:map*.82, 0x0D:m(3), 0x05:o.cold ? Math.min(86,30+t*.3) : 87+n(1.2,.05), 0x0F:36, 0x11:m(4)+n(.4,1), 0x0E:14+map*.12, 0x03:2, 0x14:.45+.35*Math.sign(Math.sin(t*4)), 0x15:.6, 0x42:14.0+n(.05,.5) };
   }
   enc(p, v) {
