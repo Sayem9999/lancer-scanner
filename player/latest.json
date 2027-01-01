@@ -1,7 +1,7 @@
 {
- "code": 9,
- "version": "2.7",
- "file": "Lancer-2.7.apk",
- "sha256": "02651d3f01154d8b5cb73585a2dd5bad0244c94ea51104df0f57ce24a1f955f8",
- "news": "Gas against petrol, next map numbers and updates from GitHub."
+ "code": 10,
+ "version": "2.8",
+ "file": "Lancer-2.8.apk",
+ "sha256": "22973c79fc3f02dabbb48021d95a1bde30912f322499740557a24483dff71bb5",
+ "news": "The battery voltage is now read before the starter turns."
 }
